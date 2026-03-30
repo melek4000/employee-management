@@ -1,0 +1,52 @@
+---
+- name: Create monitoring namespace
+  become: false
+  k8s:
+    name: monitoring
+    api_version: v1
+    kind: Namespace
+    state: present
+
+- name: Add Prometheus Helm chart repo
+  become: false
+  command: >
+    helm repo add prometheus-community
+    https://prometheus-community.github.io/helm-charts
+  changed_when: false
+
+- name: Update Helm repos
+  become: false
+  command: helm repo update
+  changed_when: false
+
+- name: Deploy kube-prometheus-stack
+  become: false
+  command: >
+    helm upgrade --install kube-prometheus-stack
+    prometheus-community/kube-prometheus-stack
+    --namespace monitoring
+    --set grafana.adminPassword=admin123
+    --set grafana.service.type=NodePort
+    --set grafana.service.nodePort=32000
+    --set prometheus.service.type=NodePort
+    --set prometheus.service.nodePort=32001
+    --set "prometheus.prometheusSpec.additionalScrapeConfigs[0].job_name=ems-api"
+    --set "prometheus.prometheusSpec.additionalScrapeConfigs[0].static_configs[0].targets[0]=employee-management-svc.ems-app.svc.cluster.local:80"
+    --set "prometheus.prometheusSpec.additionalScrapeConfigs[0].metrics_path=/metrics"
+    --wait --timeout=300s
+  register: helm_result
+
+- name: Wait for Grafana pod
+  become: false
+  command: >
+    kubectl wait pod
+    -l app.kubernetes.io/name=grafana
+    -n monitoring
+    --for=condition=Ready
+    --timeout=180s
+
+- name: Show monitoring access info
+  debug:
+    msg:
+      - "Grafana    → http://$(minikube ip):32000 (admin/admin123)"
+      - "Prometheus → http://$(minikube ip):32001"

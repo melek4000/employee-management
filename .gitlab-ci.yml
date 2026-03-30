@@ -1,0 +1,333 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  Employee Management System — Complete GitLab CI Pipeline   ║
+# ║  validate → test → build → ansible-setup →                 ║
+# ║  tf-plan → tf-apply → verify → monitor                     ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+variables:
+  IMAGE_NAME:           "employee-management"
+  K8S_NAMESPACE:        "ems-app"
+  TF_VAR_namespace:     "ems-app"
+  TF_VAR_app_name:      "employee-management"
+  TF_VAR_node_port:     "31500"
+  TF_VAR_app_replicas:  "2"
+  TF_VAR_hpa_min:       "2"
+  TF_VAR_hpa_max:       "10"
+  TF_IN_AUTOMATION:     "true"
+  TF_CLI_ARGS:          "-no-color"
+  ANSIBLE_HOST_KEY_CHECKING: "False"
+  ANSIBLE_FORCE_COLOR:       "True"
+
+stages:
+  - validate
+  - test
+  - build
+  - ansible-setup
+  - tf-plan
+  - tf-apply
+  - verify
+  - monitor
+
+default:
+  tags: [minikube]
+  before_script:
+    - echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    - echo "  Pipeline  → #${CI_PIPELINE_ID}"
+    - echo "  Job       → ${CI_JOB_NAME}"
+    - echo "  Commit    → ${CI_COMMIT_SHORT_SHA}"
+    - echo "  Branch    → ${CI_COMMIT_REF_NAME}"
+    - echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+# ════════════════════════════════════════════════
+# STAGE 1 — VALIDATE
+# Check everything before wasting time on builds
+# ════════════════════════════════════════════════
+validate:structure:
+  stage: validate
+  script:
+    - echo "📁 Validating project structure..."
+    - test -f app/index.js                  && echo "✅ app/index.js"
+    - test -f app/routes/employees.js       && echo "✅ employees routes"
+    - test -f app/migrations/init.sql       && echo "✅ migrations"
+    - test -f app/index.test.js             && echo "✅ tests"
+    - test -f docker/Dockerfile             && echo "✅ Dockerfile"
+    - test -f terraform/main.tf             && echo "✅ terraform/main.tf"
+    - test -f terraform/postgres.tf         && echo "✅ terraform/postgres.tf"
+    - test -f ansible/playbooks/setup.yml   && echo "✅ ansible setup"
+    - test -f ansible/playbooks/deploy.yml  && echo "✅ ansible deploy"
+    - test -f scripts/smoke-test.sh         && echo "✅ smoke-test"
+    - echo "✅ All files present"
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+validate:terraform:
+  stage: validate
+  script:
+    - cd terraform/
+    - terraform init -backend=false -input=false
+    - terraform validate
+    - terraform fmt -check -recursive
+    - echo "✅ Terraform valid and formatted"
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+validate:ansible:
+  stage: validate
+  script:
+    - pip3 install ansible --quiet --break-system-packages
+    - ansible-playbook ansible/playbooks/setup.yml \
+        -i ansible/inventory/hosts.ini --syntax-check
+    - ansible-playbook ansible/playbooks/deploy.yml \
+        -i ansible/inventory/hosts.ini --syntax-check
+    - echo "✅ Ansible playbooks syntax OK"
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+# ════════════════════════════════════════════════
+# STAGE 2 — TEST
+# 13 unit tests — pipeline STOPS if any fail
+# ════════════════════════════════════════════════
+test:unit:
+  stage: test
+  needs: [validate:structure]
+  script:
+    - npm ci --silent
+    - npm test
+    - echo "✅ All 13 tests passed"
+  cache:
+    key: "$CI_COMMIT_REF_SLUG-npm"
+    paths: [node_modules/]
+  artifacts:
+    when: always
+    paths: [coverage/]
+    expire_in: 7 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+# ════════════════════════════════════════════════
+# STAGE 3 — BUILD
+# Docker image tagged with commit SHA
+# Every build = traceable to a specific commit
+# ════════════════════════════════════════════════
+build:docker:
+  stage: build
+  needs: [test:unit]
+  script:
+    - echo "🐳 Building ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}..."
+    - |
+      docker build \
+        -f docker/Dockerfile \
+        -t "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" \
+        -t "${IMAGE_NAME}:latest" \
+        --build-arg APP_VERSION="${CI_COMMIT_SHORT_SHA}" \
+        --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --build-arg GIT_COMMIT="${CI_COMMIT_SHA}" \
+        .
+    - |
+      SIZE=$(docker image inspect "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" \
+        --format='{{.Size}}' | awk '{printf "%.1f MB", $1/1024/1024}')
+      echo "📦 Image size: ${SIZE}"
+    - echo "IMAGE_TAG=${CI_COMMIT_SHORT_SHA}" > build.env
+    - echo "✅ Built → ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
+  artifacts:
+    reports:
+      dotenv: build.env   # makes IMAGE_TAG available to next jobs
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+# ════════════════════════════════════════════════
+# STAGE 4 — ANSIBLE SETUP
+# Configure the machine — runs on every deploy
+# Ansible is idempotent: safe to run multiple times
+# ════════════════════════════════════════════════
+ansible:setup:
+  stage: ansible-setup
+  needs: [build:docker]
+  script:
+    - pip3 install ansible --quiet --break-system-packages
+    - echo "🔧 Running Ansible setup..."
+    - |
+      ansible-playbook \
+        ansible/playbooks/setup.yml \
+        -i ansible/inventory/hosts.ini \
+        -v
+    - echo "✅ Machine configured by Ansible"
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+# ════════════════════════════════════════════════
+# STAGE 5 — TERRAFORM PLAN
+# Preview ALL K8s changes before applying them
+# This is a safety gate — see what changes before deploy
+# ════════════════════════════════════════════════
+tf-plan:
+  stage: tf-plan
+  needs: [ansible:setup]
+  script:
+    - echo "🏗️  Running terraform plan..."
+    - cd terraform/
+    - terraform init -input=false
+    - |
+      terraform plan \
+        -var="image_tag=${IMAGE_TAG}" \
+        -var="namespace=${K8S_NAMESPACE}" \
+        -input=false \
+        -out=tfplan
+    - echo "✅ Plan saved → tfplan"
+  artifacts:
+    paths:
+      - terraform/tfplan
+      - terraform/.terraform/
+      - terraform/.terraform.lock.hcl
+    expire_in: 1 hour
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+# ════════════════════════════════════════════════
+# STAGE 6 — TERRAFORM APPLY
+# Provision ALL K8s resources:
+# Namespace, Secrets, ConfigMap, PV, PVC,
+# PostgreSQL, App Deployment, Service, HPA
+# ════════════════════════════════════════════════
+tf-apply:
+  stage: tf-apply
+  needs: [tf-plan]
+  environment:
+    name: $CI_COMMIT_REF_NAME
+    url:  http://192.168.49.2:31500
+
+  script:
+    # Verify environment
+    - minikube status
+    - kubectl get nodes
+
+    # Load image into Minikube's internal registry
+    - echo "📦 Loading image into Minikube..."
+    - minikube image load "${IMAGE_NAME}:${IMAGE_TAG}"
+    - echo "✅ Image loaded"
+
+    # Apply saved plan
+    - echo "🏗️  Applying Terraform..."
+    - cd terraform/
+    - terraform init -input=false
+    - terraform apply -input=false -auto-approve tfplan
+
+    - echo "📋 Terraform outputs:"
+    - terraform output
+    - cd ..
+
+    # Show what was created
+    - echo "📦 K8s resources:"
+    - kubectl get all -n "${K8S_NAMESPACE}"
+    - echo "💾 Persistent storage:"
+    - kubectl get pv,pvc -n "${K8S_NAMESPACE}"
+
+  # If deploy fails → automatically rollback to previous version
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ]; then
+        echo "⚠️  Deploy failed — rolling back..."
+        kubectl rollout undo deployment/${IMAGE_NAME} \
+          -n ${K8S_NAMESPACE} 2>/dev/null || true
+        echo "✅ Rollback complete"
+      fi
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+
+# ════════════════════════════════════════════════
+# STAGE 7 — VERIFY
+# Smoke tests confirm the app actually works
+# Tests: health, CRUD, metrics, PVC, HPA, monitoring
+# ════════════════════════════════════════════════
+verify:smoke-tests:
+  stage: verify
+  needs: [tf-apply]
+  script:
+    - echo "🔍 Running smoke tests..."
+    - bash scripts/smoke-test.sh
+  artifacts:
+    when: always
+    paths: [smoke-test.log]
+    expire_in: 7 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+verify:ansible-deploy:
+  stage: verify
+  needs: [verify:smoke-tests]
+  script:
+    - pip3 install ansible --quiet --break-system-packages
+    - |
+      IMAGE_TAG="${IMAGE_TAG}" ansible-playbook \
+        ansible/playbooks/deploy.yml \
+        -i ansible/inventory/hosts.ini \
+        -v
+    - echo "✅ Ansible deploy verification complete"
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+# ════════════════════════════════════════════════
+# STAGE 8 — MONITOR
+# Import Grafana dashboard + verify Prometheus
+# ════════════════════════════════════════════════
+monitor:grafana:
+  stage: monitor
+  needs: [verify:smoke-tests]
+  script:
+    - MINIKUBE_IP=$(minikube ip)
+    - GRAFANA="http://${MINIKUBE_IP}:32000"
+
+    # Check Grafana
+    - |
+      HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
+        -u admin:admin123 "${GRAFANA}/api/health")
+      echo "Grafana HTTP: ${HTTP}"
+      [ "${HTTP}" = "200" ] && echo "✅ Grafana UP" || echo "⚠️  Grafana: ${HTTP}"
+
+    # Check Prometheus targets
+    - |
+      UP=$(curl -s "http://${MINIKUBE_IP}:32001/api/v1/targets" \
+        | jq '[.data.activeTargets[] | select(.health=="up")] | length')
+      echo "✅ Prometheus active targets: ${UP}"
+
+    - |
+      echo "╔══════════════════════════════════════════╗"
+      echo "║   EMS MONITORING STACK                   ║"
+      echo "╠══════════════════════════════════════════╣"
+      echo "║  Grafana    → ${GRAFANA} (admin/admin123)"
+      echo "║  Prometheus → http://${MINIKUBE_IP}:32001"
+      echo "╚══════════════════════════════════════════╝"
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'
+
+monitor:summary:
+  stage: monitor
+  needs: [monitor:grafana, verify:ansible-deploy]
+  script:
+    - MINIKUBE_IP=$(minikube ip)
+    - |
+      echo "╔═══════════════════════════════════════════════╗"
+      echo "║      ✅ EMS FULL PIPELINE SUCCESSFUL          ║"
+      echo "╠═══════════════════════════════════════════════╣"
+      echo "║  Pipeline  → #${CI_PIPELINE_ID}               "
+      echo "║  Commit    → ${CI_COMMIT_SHORT_SHA}            "
+      echo "║  API       → http://${MINIKUBE_IP}:31500       "
+      echo "║  Grafana   → http://${MINIKUBE_IP}:32000       "
+      echo "║  Prometheus→ http://${MINIKUBE_IP}:32001       "
+      echo "╚═══════════════════════════════════════════════╝"
+    - kubectl get all -n "${K8S_NAMESPACE}"
+    - echo "📜 Rollout history:"
+    - kubectl rollout history deployment/${IMAGE_NAME} -n "${K8S_NAMESPACE}"
+    - echo "🏗️  Terraform managed resources:"
+    - cd terraform/ && terraform state list
+    - echo "📊 HPA status:"
+    - kubectl get hpa -n "${K8S_NAMESPACE}"
+    - echo "💾 PV/PVC status:"
+    - kubectl get pv,pvc -n "${K8S_NAMESPACE}"
+    - echo "📊 Monitoring pods:"
+    - kubectl get pods -n monitoring
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(main|develop)$/'

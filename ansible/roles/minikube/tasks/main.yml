@@ -1,0 +1,58 @@
+---
+- name: Install kubectl
+  get_url:
+    url:  https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl
+    dest: /usr/local/bin/kubectl
+    mode: '0755'
+
+- name: Install Minikube
+  get_url:
+    url:  https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+    dest: /usr/local/bin/minikube
+    mode: '0755'
+
+- name: Install Helm
+  shell: |
+    curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    creates: /usr/local/bin/helm
+
+- name: Install Terraform
+  shell: |
+    wget -O- https://apt.releases.hashicorp.com/gpg | \
+      gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+    echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] \
+      https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
+      tee /etc/apt/sources.list.d/hashicorp.list
+    apt-get update && apt-get install -y terraform
+  args:
+    creates: /usr/local/bin/terraform
+
+- name: Start Minikube with enough resources for EMS
+  become: false
+  command: >
+    minikube start
+    --cpus=3
+    --memory=5120
+    --driver=docker
+    --addons=metrics-server
+  register: minikube_start
+  changed_when: "'Starting' in minikube_start.stdout"
+
+- name: Enable Minikube addons
+  become: false
+  command: "minikube addons enable {{ item }}"
+  loop:
+    - metrics-server
+    - dashboard
+  ignore_errors: true
+
+- name: Verify Minikube
+  become: false
+  command: minikube status
+  register: mstatus
+  changed_when: false
+
+- name: Show Minikube status
+  debug:
+    msg: "{{ mstatus.stdout_lines }}"

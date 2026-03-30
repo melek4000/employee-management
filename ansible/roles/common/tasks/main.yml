@@ -1,0 +1,36 @@
+---
+- name: Update apt cache
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+  when: ansible_os_family == "Debian"
+
+- name: Install system prerequisites
+  package:
+    name:
+      - curl
+      - wget
+      - git
+      - jq
+      - python3-pip
+      - apt-transport-https
+      - ca-certificates
+      - gnupg
+      - postgresql-client  # pg_isready command
+    state: present
+
+- name: Install Python Kubernetes client
+  pip:
+    name: kubernetes
+    state: present
+    extra_args: --break-system-packages
+
+- name: Create EMS directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /opt/ems
+    - /opt/ems/logs
+    - /mnt/data/postgres   # PV hostPath location

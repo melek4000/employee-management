@@ -1,0 +1,54 @@
+MINIKUBE_IP=$(minikube ip)
+GRAFANA="http://${MINIKUBE_IP}:32000"
+
+# Wait for Grafana
+kubectl wait pod \
+  -l app.kubernetes.io/name=grafana \
+  -n monitoring \
+  --for=condition=Ready \
+  --timeout=180s
+
+# Import EMS dashboard
+curl -s -X POST \
+  -H "Content-Type: application/json" \
+  -u admin:admin123 \
+  "${GRAFANA}/api/dashboards/import" \
+  -d '{
+    "dashboard": {
+      "title": "EMS — Employee Management System",
+      "uid": "ems-dashboard",
+      "refresh": "10s",
+      "panels": [
+        {"id":1,"type":"timeseries","title":"HTTP Requests / sec",
+         "gridPos":{"x":0,"y":0,"w":12,"h":8},
+         "targets":[{"expr":"rate(ems_http_requests_total[1m])",
+           "legendFormat":"{{method}} {{route}}"}]},
+        {"id":2,"type":"gauge","title":"Total Employees",
+         "gridPos":{"x":12,"y":0,"w":6,"h":8},
+         "targets":[{"expr":"ems_employees_total"}],
+         "options":{"reduceOptions":{"calcs":["lastNotNull"]}}},
+        {"id":3,"type":"timeseries","title":"Request Duration p99",
+         "gridPos":{"x":0,"y":8,"w":12,"h":8},
+         "targets":[{"expr":"histogram_quantile(0.99,rate(ems_http_duration_seconds_bucket[5m]))",
+           "legendFormat":"p99 latency"}]},
+        {"id":4,"type":"stat","title":"Error Rate 5xx",
+         "gridPos":{"x":12,"y":8,"w":6,"h":4},
+         "targets":[{"expr":"rate(ems_http_requests_total{status=~\"5..\"}[5m])"}]},
+        {"id":5,"type":"timeseries","title":"Pod CPU Usage",
+         "gridPos":{"x":0,"y":16,"w":12,"h":8},
+         "targets":[{"expr":"rate(container_cpu_usage_seconds_total{namespace=\"ems-app\"}[1m])",
+           "legendFormat":"{{pod}}"}]},
+        {"id":6,"type":"timeseries","title":"Pod Memory",
+         "gridPos":{"x":12,"y":16,"w":12,"h":8},
+         "targets":[{"expr":"container_memory_working_set_bytes{namespace=\"ems-app\"}",
+           "legendFormat":"{{pod}}"}]},
+        {"id":7,"type":"stat","title":"Active Pods",
+         "gridPos":{"x":0,"y":24,"w":4,"h":4},
+         "targets":[{"expr":"count(up{namespace=\"ems-app\"})"}]},
+        {"id":8,"type":"stat","title":"PVC Bound",
+         "gridPos":{"x":4,"y":24,"w":4,"h":4},
+         "targets":[{"expr":"kube_persistentvolumeclaim_status_phase{namespace=\"ems-app\",phase=\"Bound\"}"}]}
+      ]
+    },
+    "overwrite": true, "folderId": 0
+  }' | jq '{status:.status, title:.title}'

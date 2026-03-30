@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+*.log
+.env
+terraform/.terraform/
+terraform/terraform.tfstate
+terraform/terraform.tfstate.backup
+terraform/tfplan
+terraform/.terraform.lock.hcl

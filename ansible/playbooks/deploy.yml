@@ -1,0 +1,53 @@
+---
+- name: EMS — Deploy Application
+  hosts: local
+  become: false
+  vars:
+    app_name:  employee-management
+    namespace: ems-app
+    image_tag: "{{ lookup('env','IMAGE_TAG') | default('latest') }}"
+
+  tasks:
+    - name: Show deploy banner
+      debug:
+        msg: "Deploying {{ app_name }}:{{ image_tag }} → {{ namespace }}"
+
+    - name: Load image into Minikube
+      command: "minikube image load {{ app_name }}:{{ image_tag }}"
+
+    - name: Run Terraform apply
+      shell: |
+        cd /home/{{ ansible_user_id }}/employee-management/terraform
+        terraform init -input=false
+        terraform apply \
+          -var="image_tag={{ image_tag }}" \
+          -var="namespace={{ namespace }}" \
+          -auto-approve -input=false
+      register: tf_out
+
+    - name: Show Terraform result
+      debug:
+        msg: "{{ tf_out.stdout_lines[-15:] }}"
+
+    - name: Wait for app rollout
+      command: >
+        kubectl rollout status deployment/{{ app_name }}
+        -n {{ namespace }} --timeout=180s
+
+    - name: Get all resources
+      command: kubectl get all -n {{ namespace }}
+      register: all_res
+      changed_when: false
+
+    - name: Show resources
+      debug:
+        msg: "{{ all_res.stdout_lines }}"
+
+    - name: Verify PV and PVC
+      command: kubectl get pv,pvc -n {{ namespace }}
+      register: pvs
+      changed_when: false
+
+    - name: Show PV/PVC
+      debug:
+        msg: "{{ pvs.stdout_lines }}"

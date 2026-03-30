@@ -1,0 +1,14 @@
+cat > .dockerignore << 'EOF'
+node_modules
+npm-debug.log
+.git
+.gitignore
+terraform/
+ansible/
+scripts/
+monitoring/
+*.md
+.gitlab-ci.yml
+coverage/
+.env
+EOF

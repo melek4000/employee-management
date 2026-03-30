@@ -1,0 +1,43 @@
+---
+- name: EMS — Full Environment Setup
+  hosts: local
+  become: yes
+  vars:
+    project: employee-management
+
+  pre_tasks:
+    - name: Banner
+      debug:
+        msg: |
+          ╔════════════════════════════════════════╗
+          ║   EMS Enterprise DevOps Setup          ║
+          ║   Host: {{ inventory_hostname }}       ║
+          ╚════════════════════════════════════════╝
+
+  roles:
+    - common
+    - docker
+    - minikube
+    - monitoring
+
+  post_tasks:
+    - name: Verify tools
+      become: false
+      command: "{{ item }}"
+      loop:
+        - docker --version
+        - kubectl version --client --short
+        - minikube version
+        - helm version --short
+        - terraform version
+      register: vers
+      changed_when: false
+
+    - name: Show versions
+      debug:
+        msg: "{{ item.stdout }}"
+      loop: "{{ vers.results }}"
+
+    - name: Done
+      debug:
+        msg: "✅ EMS environment ready!"
